@@ -200,3 +200,52 @@ func TestSnapshotHashIncludesAddItems(t *testing.T) {
 		t.Fatalf("snapshot hash should cover add items and stay compatible for drop items")
 	}
 }
+
+func TestPrecreateBaseTimeIsStable(t *testing.T) {
+	l := loc(t)
+	meta := colMeta("RANGE COLUMNS", "`created_at`", "created_at", "datetime",
+		pm("p20261216", "'2026-12-17'"),
+		pm("p20261217", "'2026-12-18'"),
+	)
+	cfg := model.Config{TableSchema: "db", TableName: "t", RetentionDays: 30, PrecreateInterval: "day", PrecreateAhead: 2}
+	preview := time.Date(2026, 12, 17, 23, 59, 30, 0, l)
+	a := PlanPrecreate(cfg, meta, preview, l)
+	// 预览 23:59 → 确认 00:01：沿用预览时持久化的基准时间，SQL 不变
+	base, err := time.ParseInLocation(DisplayLayout, a.CutoffTime, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := PlanPrecreateUntil(cfg, meta, base, l)
+	if a.Status != "pending" || a.SQLText != b.SQLText || a.CutoffTime != "2026-12-17 23:59:30" {
+		t.Fatalf("plan changed with same base: %q vs %q (%s)", a.SQLText, b.SQLText, a.CutoffTime)
+	}
+	// 若按确认时刻重新计算则会多一个分区（说明基准时间确实起作用）
+	c := PlanPrecreate(cfg, meta, preview.Add(2*time.Minute), l)
+	if c.SQLText == a.SQLText {
+		t.Fatalf("expected different plan when base moves across midnight")
+	}
+}
+
+func TestPrecreateMaxValueProbeErrorNote(t *testing.T) {
+	l := loc(t)
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, l)
+	meta := colMeta("RANGE COLUMNS", "`created_at`", "created_at", "datetime",
+		pm("p20261217", "'2026-12-18'"),
+		pm("pmax", "MAXVALUE"),
+	)
+	meta.MaxValueErr = "SELECT command denied"
+	cfg := model.Config{TableSchema: "db", TableName: "t", RetentionDays: 30, PrecreateInterval: "day", PrecreateAhead: 2}
+	it := PlanPrecreate(cfg, meta, now, l)
+	if it.Status != "skipped" || !strings.Contains(it.Note, "SELECT command denied") || it.SQLText != "" {
+		t.Fatalf("expected skipped with probe error, got %s (%s)", it.Status, it.Note)
+	}
+	// 同一份元数据下清理项不受影响
+	cfg.RetentionDays = 1
+	meta.Partitions = append([]tidbmeta.PartitionMeta{{Name: "p20261201", Method: "RANGE COLUMNS", Expression: "`created_at`", Description: "'2026-12-02'"}}, meta.Partitions...)
+	for i := range meta.Partitions {
+		meta.Partitions[i].Ordinal = i + 1
+	}
+	if d := PlanItem(ActionDrop, cfg, meta, now, l); d.Status != "pending" || d.PartitionCount != 1 {
+		t.Fatalf("drop item should still be planned, got %s (%s)", d.Status, d.Note)
+	}
+}

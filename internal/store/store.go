@@ -54,6 +54,9 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 			if strings.Contains(strings.ToUpper(q), "ALTER TABLE") && strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 				continue
 			}
+			if strings.Contains(strings.ToUpper(q), "ALTER TABLE") {
+				return fmt.Errorf("升级控制面表结构失败（%w）。请确认平台账号对 partition_admin 有 ALTER 权限，或由 DBA 手工执行 migrations/schema.sql 末尾的 ALTER TABLE 语句后重启", err)
+			}
 			return fmt.Errorf("exec schema statement: %w", err)
 		}
 	}

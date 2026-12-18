@@ -55,6 +55,14 @@ type rangeBound struct {
 //   - empty MAXVALUE partition: ALTER TABLE ... REORGANIZE PARTITION pmax INTO (..., pmax)
 //   - MAXVALUE partition holding rows: skipped, must be handled manually (would rewrite data)
 func PlanPrecreate(cfg model.Config, meta *tidbmeta.TableMeta, now time.Time, loc *time.Location) model.Item {
+	return PlanPrecreateUntil(cfg, meta, now, loc)
+}
+
+// PlanPrecreateUntil plans partitions so that they cover base + PrecreateAhead intervals.
+// The base time is persisted in item.CutoffTime at preview (truncated to seconds so it
+// round-trips through the DATETIME column); Confirm reuses it, so crossing midnight or a
+// month boundary between preview and confirm does not change the plan.
+func PlanPrecreateUntil(cfg model.Config, meta *tidbmeta.TableMeta, base time.Time, loc *time.Location) model.Item {
 	item := model.Item{
 		Action:        ActionAdd,
 		TableSchema:   cfg.TableSchema,
@@ -63,6 +71,8 @@ func PlanPrecreate(cfg model.Config, meta *tidbmeta.TableMeta, now time.Time, lo
 		Partitions:    []model.PartitionBound{},
 		Status:        "skipped",
 	}
+	base = base.In(loc).Truncate(time.Second)
+	item.CutoffTime = base.Format(DisplayLayout)
 	skip := func(format string, a ...any) model.Item {
 		item.Note = "预建分区：" + fmt.Sprintf(format, a...)
 		return item
@@ -142,7 +152,7 @@ func PlanPrecreate(cfg model.Config, meta *tidbmeta.TableMeta, now time.Time, lo
 	}
 
 	last := bounds[len(bounds)-1]
-	horizon := stepN(now.In(loc), interval, cfg.PrecreateAhead)
+	horizon := stepN(base, interval, cfg.PrecreateAhead)
 	if last.upper.After(horizon) {
 		item.Status = "noop"
 		item.Note = fmt.Sprintf("预建分区：已覆盖至 %s，无需新增", last.upper.Format(DisplayLayout))
@@ -178,7 +188,7 @@ func PlanPrecreate(cfg model.Config, meta *tidbmeta.TableMeta, now time.Time, lo
 			break
 		}
 		if len(defs) >= MaxPrecreatePerRun {
-			notes = append(notes, fmt.Sprintf("待预建分区数超过单次上限 %d，本次仅创建前 %d 个", MaxPrecreatePerRun, MaxPrecreatePerRun))
+			notes = append(notes, fmt.Sprintf("待预建分区数超过单次上限 %d，本次仅创建前 %d 个，剩余分区将在后续计划中继续补齐（可多次生成计划或等待定时任务）", MaxPrecreatePerRun, MaxPrecreatePerRun))
 			break
 		}
 	}
@@ -186,6 +196,9 @@ func PlanPrecreate(cfg model.Config, meta *tidbmeta.TableMeta, now time.Time, lo
 	table := QuoteIdent(cfg.TableSchema) + "." + QuoteIdent(cfg.TableName)
 	if maxPart != nil {
 		if !meta.MaxValueChecked {
+			if meta.MaxValueErr != "" {
+				return skip("检查 MAXVALUE 分区 %s 是否为空失败（%s），本次不预建；请确认平台账号对该表有 SELECT 权限", maxPart.Name, meta.MaxValueErr)
+			}
 			return skip("未能确认 MAXVALUE 分区 %s 是否为空", maxPart.Name)
 		}
 		if meta.MaxValueHasRows {

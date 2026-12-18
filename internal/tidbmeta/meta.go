@@ -33,6 +33,8 @@ type TableMeta struct {
 	// MaxValueChecked/MaxValueHasRows 由 CheckMaxValue 填充，用于判断能否安全拆分 MAXVALUE 分区
 	MaxValueChecked bool
 	MaxValueHasRows bool
+	// MaxValueErr 记录探测失败原因；探测失败只影响预建项，不影响清理项
+	MaxValueErr string
 }
 
 func quoteIdent(s string) string {

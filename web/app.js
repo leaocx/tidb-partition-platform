@@ -235,7 +235,7 @@ function openConfigModal(id) {
             </label>
             <label class="field">提前预建分区数<input id="c-ahead" type="number" min="0" max="366" value="${c ? (c.precreate_ahead || 0) : 0}" /></label>
           </div>
-          <div class="help-text">预建：保证分区覆盖到「当前时间 + N 个粒度」之后，避免新数据写入 MAXVALUE 分区或因无分区而写入失败。新分区沿用已有分区的命名规则（如 p20260501）。粒度选「关闭」或数量为 0 表示不预建。</div>
+          <div class="help-text">预建：保证分区覆盖到「当前时间 + N 个粒度」之后，避免新数据写入 MAXVALUE 分区或因无分区而写入失败。新分区沿用已有分区的命名规则（如 p20260501）。单表单次最多预建 400 个分区，超出部分会在后续计划中继续补齐。暂不支持多列 RANGE COLUMNS 表。粒度选「关闭」或数量为 0 表示不预建。</div>
           <label class="field">备注<input id="c-remark" value="${c ? esc(c.remark || '') : ''}" placeholder="可填写业务说明" /></label>
           <label class="checkbox-line"><input id="c-enabled" type="checkbox" ${!c || c.enabled ? 'checked' : ''} /> 启用该清理策略</label>
         </form>
@@ -391,7 +391,7 @@ function renderPlanDetail() {
           <div>
             <div class="item-title mono">${esc(it.table_schema)}.${esc(it.table_name)} <span class="muted" style="font-family:inherit;font-weight:normal">· ${isAdd ? '预建分区' : '清理过期分区'}</span></div>
             <div class="item-facts">
-              ${isAdd ? `<span>新增分区 ${it.partition_count} 个</span>` : `
+              ${isAdd ? `<span>预建基准时间 ${esc(it.cutoff_time || '-')}</span><span>新增分区 ${it.partition_count} 个</span>` : `
               <span>保留 ${it.retention_days} 天</span>
               <span>截止时间 ${esc(it.cutoff_time || '-')}</span>
               <span>过期分区 ${it.partition_count} 个</span>`}
@@ -420,7 +420,7 @@ function renderPlanDetail() {
   let banner = '';
   if (p.status === 'pending_confirm') banner = `<div class="banner banner-warn">计划待人工确认：请仔细核对下方分区范围与 SQL，确认无误后点击「确认执行」。</div>`;
   if (p.status === 'dry_run') banner = `<div class="banner banner-info">试运行（dry_run）计划：仅生成 SQL 并记录日志，不会执行 DDL。</div>`;
-  if (p.status === 'expired') banner = `<div class="banner banner-danger">计划已失效：预览后分区元数据发生变化，请重新生成清理计划。</div>`;
+  if (p.status === 'expired') banner = `<div class="banner banner-danger">计划已失效：${esc(p.error || '预览后分区元数据发生变化，请重新生成计划')}</div>`;
   if (p.status === 'cancelled') banner = `<div class="banner banner-info">计划已取消，未执行任何 DDL。</div>`;
   if (p.status === 'noop') banner = `<div class="banner banner-info">没有需要清理的过期分区，本次计划无需执行任何 DDL。</div>`;
   el.innerHTML = `
@@ -475,7 +475,7 @@ function openConfirmModal(id) {
     <div class="sql-box"><code>${esc(it.sql_text)}</code></div>`).join('');
   showModal(`
     <div class="modal modal-wide">
-      <div class="modal-head"><h3>确认执行清理计划</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
+      <div class="modal-head"><h3>确认执行计划（清理过期分区 / 预建分区）</h3><button class="modal-close" onclick="closeModal()">&times;</button></div>
       <div class="modal-body">
         <div class="banner banner-danger">确认后将真实执行以下 SQL（DROP PARTITION 清理过期分区 / ADD、REORGANIZE PARTITION 预建分区），被删除分区的数据<b>不可恢复</b>，请再次确认分区范围与保留天数无误！</div>
         <div class="sql-list">${stmts || '<div class="empty">没有可执行 SQL</div>'}</div>

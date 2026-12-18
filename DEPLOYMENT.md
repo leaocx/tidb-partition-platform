@@ -152,7 +152,10 @@ TIDB_DSN='partition_mgr:ChangeMe_StrongPwd@tcp(192.168.2.1:4704)/?parseTime=true
 - 新边界从最后一个非 MAXVALUE 分区的上界开始按粒度递推，边界字面量格式（日期 / 日期时间 / 秒 / 毫秒 / YYYYMMDD / TO_DAYS）与已有分区保持一致。
 - `auto` 粒度根据最后两个分区边界的间隔识别（1 天 / 7 天 / 1 个月），识别失败时需显式指定。
 - 分区名沿用最后一个分区的命名规则：识别 `前缀 + YYYYMMDD` 或 `前缀 + YYYYMM`，并判断日期取的是分区下界还是上界（如 `p20261217 VALUES LESS THAN ('2026-12-18')` 视为按下界命名）；无法识别时使用 `p` + 下界日期。生成的名称与已有分区重名时跳过并提示。
-- 单个计划单表最多预建 400 个分区（应对最后一个分区边界远落后于当前时间的情况）。
+- 单个计划单表最多预建 400 个分区（应对最后一个分区边界远落后于当前时间的情况）；超过时本次只补前 400 个，剩余部分需再次生成计划或等待后续定时任务继续补齐（可能需要多轮）。
+- 暂不支持多列 `RANGE COLUMNS(a, b)` 表的预建（边界无法解析，预览时标记 `skipped`，不会执行 DDL）。
+- 检查 MAXVALUE 分区是否为空失败（如缺少 `SELECT` 权限、超时）时，只有该表的预建项标记 `skipped` 并给出原因，过期分区清理不受影响。
+- 预建的目标覆盖时间以 **预览时刻** 为基准（保存在计划条目中），跨零点/跨月确认不会导致计划失效；确认时如果预建条件发生变化（边界被修改、MAXVALUE 变为非空、探测失败、配置变更），只跳过该预建项，清理项照常执行。
 - 预建项与清理项走同一套「预览 → 确认 → 执行」流程、快照校验（确认时边界或 MAXVALUE 状态变化会使计划失效）和定时模式（dry_run / approve / auto）；同一张表先执行清理、再执行预建。
 - 账号权限：预建需要业务库的 `ALTER` 权限，检查 MAXVALUE 分区是否为空需要 `SELECT` 权限（见 3.1 示例）。
 
@@ -386,5 +389,5 @@ sudo systemctl daemon-reload
 ## 10. 版本与验证记录
 
 - v1.0.0：Go 单体后端 + 内嵌前端；控制面系统表位于 TiDB `partition_admin`；支持配置管理、计划预览、人工确认执行、执行/审计日志、定时任务（dry_run/approve/auto）、RBAC、租约锁与快照防变更。
-- v1.1.0：新增「预建未来分区」：保留策略支持预建粒度与提前预建数量，计划中生成 ADD PARTITION / REORGANIZE PARTITION（拆分空 MAXVALUE 分区）SQL，与清理共用确认、快照校验与定时流程；控制面表新增 `precreate_interval`、`precreate_ahead`、`action` 列（自动升级）。已在 TiDB v8.5.1 验证：日（RANGE COLUMNS）、月（RANGE COLUMNS + 空 MAXVALUE）、月（整型 epoch + 空 MAXVALUE）、周（TO_DAYS）预建执行成功，MAXVALUE 有数据时跳过，确认前元数据变化拒绝执行，v1.0.0 控制面表自动补列。
+- v1.1.0：新增「预建未来分区」：保留策略支持预建粒度与提前预建数量，计划中生成 ADD PARTITION / REORGANIZE PARTITION（拆分空 MAXVALUE 分区）SQL，与清理共用确认、快照校验与定时流程；控制面表新增 `precreate_interval`、`precreate_ahead`、`action` 列（自动升级）。已在 TiDB v8.5.1 验证：日（RANGE COLUMNS）、月（RANGE COLUMNS + 空 MAXVALUE）、月（整型 epoch + 空 MAXVALUE）、周（TO_DAYS）预建执行成功，MAXVALUE 有数据时跳过，确认前元数据变化拒绝执行，v1.0.0 控制面表自动补列。另在 TiDB v7.1.6（社区版镜像中 7.1 系列最新版）验证：v1.0.0 → v1.1.0 启动自动补列（`ADD COLUMN IF NOT EXISTS` 可用、重复启动幂等），REORGANIZE 拆分空 MAXVALUE（RANGE COLUMNS / 整型 epoch）与 ADD PARTITION 执行成功。
 - v1.0.0 已在 TiDB v7.1.9（192.168.2.1:4704）完成端到端验证：4 张演示表（日/周/月/整型 epoch）生成并执行 DROP PARTITION 成功；二次预览无过期分区；快照变化拒绝执行；定时三种模式触发成功；`go test ./...` 通过。
