@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TiDB 分区清理平台</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="login-view" class="login-wrap hidden">
+    <div class="login-card">
+      <div class="brand-lg">TiDB 分区清理平台</div>
+      <p class="muted login-sub">历史分区自动清理 · 人工确认执行 · 全链路 SQL 日志</p>
+      <form id="login-form">
+        <label class="field">用户名
+          <input id="login-username" autocomplete="username" value="admin" placeholder="请输入用户名" />
+        </label>
+        <label class="field">密码
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="请输入密码" />
+        </label>
+        <div id="caps-warning" class="caps-warning hidden">大写锁定已开启，请输入小写密码</div>
+        <label class="check-line"><input id="show-password" type="checkbox" /> 显示密码</label>
+        <div id="login-error" class="error-text"></div>
+        <button class="btn btn-primary btn-block" type="submit" id="login-btn">登录</button>
+      </form>
+      <div class="login-hint">默认账号：admin / admin123（管理员） · operator / operator123（运维）</div>
+    </div>
+  </div>
+
+  <div id="app-view" class="app hidden">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-dot"></span>TiDB 分区清理</div>
+      <nav id="nav">
+        <button data-view="overview" class="nav-item">总览</button>
+        <button data-view="configs" class="nav-item">配置管理</button>
+        <button data-view="plans" class="nav-item">清理计划</button>
+        <button data-view="logs" class="nav-item">执行日志</button>
+        <button data-view="schedule" class="nav-item">定时任务</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div id="user-info" class="user-info"></div>
+        <button id="logout-btn" class="btn btn-ghost btn-sm">退出登录</button>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <h1 id="page-title">总览</h1>
+        <div id="top-actions" class="top-actions"></div>
+      </header>
+      <section id="content" class="content"></section>
+    </main>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

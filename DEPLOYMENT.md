@@ -1,0 +1,370 @@
+# TiDB 分区表历史分区清理平台 — 环境搭建与部署文档
+
+版本：v1.0.0（2026-12-17）
+
+## 1. 交付物与架构
+
+平台为单个 Go 可执行文件，前端页面已内嵌，无需额外部署 Nginx 或 Node。
+
+- 浏览器/接口访问：`http://<服务器IP>:18080`
+- 平台直连 TiDB：读取 `information_schema` 元数据、执行 `ALTER TABLE ... DROP PARTITION`、读写控制面库 `partition_admin`
+- 控制面系统表与业务表位于同一个 TiDB 集群的独立 schema `partition_admin`
+- 平台登录账号保存在 TiDB 表 `partition_admin.platform_user`（密码 bcrypt 哈希）
+
+发布包内容（按 CPU 架构区分 linux-amd64 / linux-arm64）：
+
+```
+partition-platform                  # 可执行文件
+schema.sql                          # 控制面系统表建表 SQL
+partition-platform.env.example      # 环境变量样例
+partition-platform.service          # systemd 服务文件
+init_db.sh                          # 手动初始化系统表脚本
+grant_example.sql                   # TiDB 账号授权示例
+demo_seed.sql                       # 可选演示数据（db1~db4）
+gen_demo_sql.js                     # 可选演示数据生成脚本（需要 Node）
+DEPLOYMENT.md                       # 本文档
+README.md                           # 项目说明
+```
+
+## 2. 环境要求
+
+| 项目 | 要求 |
+| --- | --- |
+| 操作系统 | Linux x86_64（amd64）或 Linux arm64；也提供 macOS 本地开发二进制 |
+| TiDB | v7.1+（已在 v7.1.9 / Core v8.5.5 验证），标准 MySQL 协议端口可达 |
+| 网络 | 平台服务器能访问 TiDB 端口（示例 4704，默认 4000）；用户浏览器能访问平台端口 18080 |
+| 时区 | 平台内部固定按 `Asia/Shanghai` 计算分区边界；建议 TiDB 集群时区也为 Asia/Shanghai |
+| 外部依赖 | 后端无其他依赖；`mysql` 客户端仅在手动建表/导入演示数据时需要 |
+| 资源 | 1C / 256MB 内存即可；主要消耗取决于 TiDB 元数据查询与 DDL |
+
+## 3. TiDB 准备
+
+### 3.1 准备平台专用账号（推荐，最小权限）
+
+使用 DBA/root 账号登录 TiDB，按 `grant_example.sql` 创建账号并授权（替换用户名、密码、业务库名）：
+
+```sql
+CREATE USER 'partition_mgr'@'%' IDENTIFIED BY 'ChangeMe_StrongPwd';
+
+-- 控制面库：读写配置/计划/日志/审计/调度/锁/用户表；如允许平台启动自动建表还需 CREATE
+GRANT ALL PRIVILEGES ON `partition_admin`.* TO 'partition_mgr'@'%';
+
+-- 每个需要清理的业务库：需要 SELECT（读表结构/分区元数据）、ALTER 与 DROP（执行 DROP PARTITION）
+GRANT SELECT, ALTER, DROP ON `db1`.* TO 'partition_mgr'@'%';
+GRANT SELECT, ALTER, DROP ON `db2`.* TO 'partition_mgr'@'%';
+GRANT SELECT, ALTER, DROP ON `db3`.* TO 'partition_mgr'@'%';
+GRANT SELECT, ALTER, DROP ON `db4`.* TO 'partition_mgr'@'%';
+
+-- 可选：显式授予 information_schema 查询权限（TiDB 支持）
+GRANT SELECT ON `information_schema`.* TO 'partition_mgr'@'%';
+```
+
+注意事项：
+- 平台通过 TiDB 读取 `information_schema.partitions/tables/columns`，TiDB 会按账号对目标表的权限过滤元数据可见性；因此业务库至少要有 `SELECT` 权限。
+- 不需要访问 TiKV 或 SSH TiDB 服务器，只需要 TiDB SQL 端口。
+- 平台不要求修改特殊 TiDB 参数；但必须保证 `information_schema.partitions` 可查询（TiDB 原生支持，含 `PARTITION_DESCRIPTION`、`TIDB_PARTITION_ID` 等字段）。
+- 如果账号密码包含特殊字符，建议先在 DSN 中测试连接；为降低转义问题，建议使用字母数字加 `_` `@` 以外的简单强密码，或在测试环境验证后再用于生产。
+
+### 3.2 初始化系统表（二选一）
+
+**方式 A：平台启动时自动初始化（推荐）**
+
+使用具备权限的账号后直接启动平台，程序会自动执行内嵌的 `schema.sql`：
+- `CREATE DATABASE IF NOT EXISTS partition_admin`
+- 创建全部控制面表（IF NOT EXISTS）
+- 若 `platform_user` 为空，自动写入 3 个默认账号（见 3.3）
+- 若 `schedule_config` 无记录，自动写入默认定时配置（启用=0，mode=approve，cron=`0 2 * * *`，时区 Asia/Shanghai）
+
+**方式 B：DBA 预初始化系统表**
+
+先由 DBA 使用 root 或有建库权限的账号手动执行：
+
+```bash
+# 方式 1：使用脚本
+TIDB_HOST=192.168.2.1 TIDB_PORT=4704 TIDB_ROOT_USER=root TIDB_ROOT_PASSWORD='******' ./init_db.sh schema.sql
+
+# 方式 2：直接使用 mysql 客户端
+mysql -h 192.168.2.1 -P 4704 -u root -p < schema.sql
+```
+
+随后再给 `partition_mgr` 授予 `partition_admin.*` 权限并启动平台。若表已存在，平台启动时会跳过创建。
+
+控制面表清单（全部位于 `partition_admin`）：
+
+| 表名 | 用途 |
+| --- | --- |
+| `platform_user` | 平台登录用户（用户名、bcrypt 密码哈希、角色、启用状态） |
+| `partition_retention_config` | 保留策略配置表（`table_schema`、`table_name`、`partition_retention_days` 等） |
+| `partition_drop_plan` | 清理计划主表（状态、触发方式、模式、快照哈希、操作人、时间） |
+| `partition_drop_item` | 计划明细（每张表的截止时间、过期分区列表 JSON、生成 SQL、执行状态/耗时/错误） |
+| `execution_log` | 每条执行 SQL 的日志（SQL 文本、状态、影响分区数、耗时、错误） |
+| `audit_log` | 操作审计日志（登录、配置变更、生成/确认/取消计划、调度变更等） |
+| `schedule_config` | 定时任务配置（单行 id=1：cron、时区、模式、启停） |
+| `cluster_lock` | 集群 DDL 执行租约锁，防止多副本/并发重复执行 |
+
+### 3.3 默认账号与密码修改
+
+首次自动初始化后的默认账号（角色权限见 README）：
+
+| 用户名 | 默认密码 | 角色 |
+| --- | --- | --- |
+| admin | admin123 | admin（全部权限） |
+| operator | operator123 | operator（配置变更、确认执行、调度配置） |
+| viewer | viewer123 | viewer（只读） |
+
+**生产环境务必修改默认密码**。平台二进制内置改密命令（读取环境变量 `TIDB_DSN`）：
+
+```bash
+# 示例：修改 admin 密码
+TIDB_DSN='partition_mgr:ChangeMe_StrongPwd@tcp(192.168.2.1:4704)/?parseTime=true&loc=Asia%2FShanghai' \
+  /opt/partition-platform/partition-platform reset-password admin 'YourNewStrongPassword'
+
+# 如忘记密码，用有 partition_admin 写权限的 TiDB 账号执行同一命令即可
+```
+
+修改后立即生效（下次登录使用新密码），无需重启服务。
+
+### 3.4 业务分区表要求
+
+平台首版支持 `RANGE` / `RANGE COLUMNS` 分区表，且分区边界必须是可识别的时间语义：
+
+| `time_kind` | 说明 |
+| --- | --- |
+| `auto`（默认） | 自动识别：`DATE/DATETIME/TIMESTAMP` 列 → datetime；整型边界 8 位 → `yyyymmdd`，10 位 → `epoch_seconds`，13 位 → `epoch_millis`；表达式 `TO_DAYS(col)`、`UNIX_TIMESTAMP(col)` 自动识别 |
+| `datetime` | 边界为 `'YYYY-MM-DD'` 或 `'YYYY-MM-DD HH:MM:SS'` 字符串 |
+| `epoch_seconds` | 边界为 10 位 Unix 秒时间戳（整型列） |
+| `epoch_millis` | 边界为 13 位 Unix 毫秒时间戳（整型列） |
+| `yyyymmdd` | 边界为 8 位整数，如 `20261217` |
+| `to_days` | 分区表达式为 `TO_DAYS(col)` |
+
+不支持的场景（预览时会标记为 `skipped` 并展示原因，不会执行 DDL）：非分区表、`LIST/LIST COLUMNS/HASH/KEY` 分区、子分区、非时间语义分区表达式、无法解析的边界、边界非单调等。
+
+TiDB 建分区表注意：主键/唯一索引必须包含分区列（否则报错 1503/8264）。示例：
+
+```sql
+-- 日分区（按天，保留 180 天）
+CREATE TABLE db1.t1 (
+  id BIGINT NOT NULL AUTO_INCREMENT,
+  created_at DATETIME NOT NULL,
+  payload VARCHAR(64),
+  PRIMARY KEY (id, created_at),
+  KEY idx_created (created_at)
+) PARTITION BY RANGE COLUMNS(created_at) (
+  PARTITION p20261216 VALUES LESS THAN ('2026-12-17 00:00:00'),
+  PARTITION p20261217 VALUES LESS THAN ('2026-12-18 00:00:00'),
+  PARTITION pmax VALUES LESS THAN (MAXVALUE)
+);
+
+-- 周分区（每周一个分区，保留 30 天时通常保留约 5 个完整周分区）
+-- 例：pW20261214 VALUES LESS THAN ('2026-12-21 00:00:00')
+
+-- 月分区（每月一个分区，保留 180 天时通常保留约 7 个月分区）
+-- 例：pM202612 VALUES LESS THAN ('2027-01-01 00:00:00')
+
+-- 整型 epoch 秒分区
+CREATE TABLE db4.t4 (
+  id BIGINT NOT NULL AUTO_INCREMENT,
+  ts BIGINT NOT NULL,
+  payload VARCHAR(64),
+  PRIMARY KEY (id, ts),
+  KEY idx_ts (ts)
+) PARTITION BY RANGE (ts) (
+  PARTITION pT202612 VALUES LESS THAN (1798732800),
+  PARTITION pmax VALUES LESS THAN (MAXVALUE)
+);
+```
+
+### 3.5 可选：导入演示数据
+
+用于客户环境验收/演示，执行前确认不会影响现网库（`demo_seed.sql` 会 `DROP DATABASE IF EXISTS db1~db4` 并重建）：
+
+```bash
+mysql -h 192.168.2.1 -P 4704 -u root -p < demo_seed.sql
+```
+
+导入后包含 4 张演示表，且已包含过期分区：
+- `db1.t1`：2026-05-01 ~ 2026-12-31 日分区 + MAXVALUE
+- `db2.t2`：2026-09-07 ~ 2026-12-28 周分区 + MAXVALUE
+- `db3.t3`：2025-07 ~ 2026-12 月分区 + MAXVALUE
+- `db4.t4`：2025-07 ~ 2026-12 月分区（整型 epoch 秒）+ MAXVALUE
+
+真实业务环境不需要导入演示数据，直接在页面新增配置即可。
+
+## 4. 部署步骤（Linux + systemd）
+
+### 4.1 安装目录与账号
+
+```bash
+sudo useradd -r -s /sbin/nologin partition || true
+sudo mkdir -p /opt/partition-platform /etc/partition-platform
+sudo tar -xzf partition-platform-1.0.0-linux-amd64.tar.gz -C /opt/partition-platform --strip-components=1
+sudo chmod +x /opt/partition-platform/partition-platform /opt/partition-platform/init_db.sh
+```
+
+（arm64 机器请使用 linux-arm64 发布包，步骤相同。）
+
+### 4.2 配置环境变量
+
+```bash
+sudo cp /opt/partition-platform/partition-platform.env.example /etc/partition-platform/partition-platform.env
+sudo vi /etc/partition-platform/partition-platform.env
+sudo chmod 600 /etc/partition-platform/partition-platform.env
+```
+
+必须修改的配置：
+
+| 变量 | 必填 | 说明 |
+| --- | --- | --- |
+| `TIDB_DSN` | 是 | TiDB 连接串，格式 `user:password@tcp(host:port)/?parseTime=true&loc=Asia%2FShanghai&timeout=5s&readTimeout=60s&writeTimeout=60s`。**必须保留 `parseTime=true&loc=Asia%2FShanghai`**；程序默认值指向演示地址 192.168.2.1，客户环境必须覆盖 |
+| `ADDR` | 否 | 监听地址，默认 `:8080`；发布包样例为 `:18080` |
+| `SESSION_SECRET` | 建议 | 登录 Cookie HMAC 签名密钥；建议 32 位以上随机串。不设置则每次启动随机生成，重启后需重新登录 |
+
+生成随机密钥示例：`openssl rand -hex 32`。
+
+### 4.3 初始化系统表
+
+- 如果使用 root 或具备建库权限的账号：首次启动会自动建库建表并写入默认用户，可跳过本步。
+- 如果使用最小权限账号：先用 DBA/root 执行 `init_db.sh` 或 `schema.sql`（见 3.2），确保 `partition_admin` 下所有表已创建。
+
+### 4.4 安装并启动 systemd 服务
+
+```bash
+sudo cp /opt/partition-platform/partition-platform.service /etc/systemd/system/
+sudo chown -R partition:partition /opt/partition-platform
+sudo systemctl daemon-reload
+sudo systemctl enable --now partition-platform
+sudo systemctl status partition-platform
+```
+
+查看日志（JSON 结构化日志，含每条执行 SQL）：
+
+```bash
+sudo journalctl -u partition-platform -f
+# 或最近 200 行
+sudo journalctl -u partition-platform -n 200 --no-pager
+```
+
+### 4.5 手工启动（不使用 systemd 时）
+
+```bash
+cd /opt/partition-platform
+set -a
+. /etc/partition-platform/partition-platform.env
+set +a
+./partition-platform
+```
+
+或后台运行：`nohup ./partition-platform >> /var/log/partition-platform.log 2>&1 &`。
+
+### 4.6 防火墙/反向代理
+
+- 放通平台端口（示例 18080）供运维浏览器访问；如只允许内网访问，在安全组/iptables 限制来源。
+- 如需 HTTPS，可在前面加 Nginx 反向代理到 `http://127.0.0.1:18080`，无需修改平台配置（平台使用同源 Cookie）。
+
+## 5. 启动后验证
+
+### 5.1 健康检查
+
+```bash
+curl -s http://127.0.0.1:18080/api/health
+# 期望：{"status":"ok","time":"2026-12-17 15:xx:xx"}
+```
+
+### 5.2 页面访问
+
+浏览器打开 `http://<服务器IP>:18080`，使用 `admin / admin123` 登录（生产请先改密）。
+
+### 5.3 接口冒烟（可选）
+
+```bash
+# 登录并保存 Cookie
+curl -c /tmp/pp.cookies -X POST http://127.0.0.1:18080/api/login \
+  -H 'Content-Type: application/json' -d '{"username":"admin","password":"admin123"}'
+
+# 查看配置
+curl -s -b /tmp/pp.cookies http://127.0.0.1:18080/api/configs
+
+# 新增一条配置（表需真实存在且为 RANGE/RANGE COLUMNS 分区表）
+curl -s -b /tmp/pp.cookies -X POST http://127.0.0.1:18080/api/configs \
+  -H 'Content-Type: application/json' \
+  -d '{"table_schema":"db1","table_name":"t1","partition_retention_days":180,"remark":"日分区演示"}'
+
+# 生成清理计划（只读，不执行 DDL）
+curl -s -b /tmp/pp.cookies -X POST http://127.0.0.1:18080/api/plans/preview \
+  -H 'Content-Type: application/json' -d '{}'
+
+# 确认执行（真实执行 DROP PARTITION，替换 {plan_id}）
+curl -s -b /tmp/pp.cookies -X POST http://127.0.0.1:18080/api/plans/{plan_id}/confirm
+
+# 查看计划执行 SQL 日志
+curl -s -b /tmp/pp.cookies http://127.0.0.1:18080/api/plans/{plan_id}/logs
+```
+
+### 5.4 验收步骤
+
+1. 登录 → 「配置管理」新增/确认 4 条演示策略（`db1.t1 180`、`db2.t2 30`、`db3.t3 180`、`db4.t4 180`）。
+2. 点击「生成清理计划」→ 在「清理计划」页检查每张表的截止时间、过期分区名与上下界、预估行数及生成的 SQL。
+3. 点击「确认执行」→ 二次确认后执行；结果状态应为 `success`，每张表显示耗时；「执行日志」可看到每张表完整 SQL 记录。
+4. 再次生成计划应显示「无需清理/无过期分区」（演示预期：db1 保留约 180~181 天，db2 保留约 5 个完整周即 30~35 天，db3/db4 保留 7 个月即 180~210 天；`pmax` 永不删除）。
+5. 「定时任务」页可修改 cron（默认 `0 2 * * *`，Asia/Shanghai）、模式（dry_run / approve / auto）、启停，并可点击「立即触发一次」验证。
+
+## 6. 定时任务与日志说明
+
+- 调度时区固定 `Asia/Shanghai`；默认每天 02:00 执行，初始为**停用**状态，需在页面启用。
+- 模式：
+  - `dry_run`：只生成计划并记录 `execution_log`（状态 dry_run）与 JSON 日志中的 SQL，不执行 DDL；
+  - `approve`：生成待确认计划，人工在页面确认后执行；
+  - `auto`：生成计划后直接执行 DDL 并写执行日志。
+- 日志去向：
+  - 标准输出（JSON）：systemd 下由 `journalctl -u partition-platform` 收集，包含 `drop partition sql`、`dry_run drop partition sql`、`scheduled run triggered`、HTTP 请求日志；
+  - 数据库执行日志：`partition_admin.execution_log`；
+  - 操作审计：`partition_admin.audit_log`。
+- 多副本/并发保护：确认执行前通过 `partition_admin.cluster_lock` 获取租约锁（120 秒），同一时刻只允许一个执行者；页面手动执行与定时任务共用该锁。
+
+## 7. 运维与故障排查
+
+| 现象 | 排查/处理 |
+| --- | --- |
+| 服务启动失败或反复重启 | `journalctl -u partition-platform -n 200`；重点检查 `TIDB_DSN` 网络连通性、账号密码、TiDB 端口 |
+| `/api/health` 无响应 | `systemctl status partition-platform`、`ss -lntp | grep 18080`；确认 `ADDR` 未被占用 |
+| 无法登录/重启后需重新登录 | 默认账号密码是否改过；未设置 `SESSION_SECRET` 时重启会失效旧会话 |
+| 新增配置提示「表不存在/不是分区表/不支持的分区类型」 | 用 `SHOW CREATE TABLE db.t` 核对表名、是否为 RANGE/RANGE COLUMNS 分区；确认 TiDB 账号有该库 SELECT 权限 |
+| 预览状态为 `skipped`，提示解析边界失败 | 分区边界语义超出自动识别范围，在配置编辑中选择正确的 `time_kind`（datetime/epoch_seconds/epoch_millis/yyyymmdd/to_days） |
+| 确认执行提示「分区元数据已变化，请重新生成清理计划」 | 预览后分区被其他操作修改，属于保护机制；重新点击「生成清理计划」后再确认 |
+| 确认执行提示「已有清理任务正在执行」 | 另一计划或定时任务正在执行；等待其完成。若异常退出，`cluster_lock` 中租约最多 120 秒后自动失效 |
+| 执行失败 `Error 1142 / command denied` | 平台 TiDB 账号缺少目标库 `ALTER/DROP` 权限，重新授权 |
+| 定时任务未触发 | 「定时任务」页确认已启用、cron 表达式为 5 段（分 时 日 月 周）、查看 `next_run` 和 `journalctl` 中 `scheduled run triggered` |
+| 分区边界/时间显示时区不对 | 平台固定 Asia/Shanghai；请确认服务器与 TiDB 时区设置一致，DSN 中保留 `loc=Asia%2FShanghai` |
+
+日常备份建议：定期备份控制面 schema：
+
+```bash
+mysqldump -h 192.168.2.1 -P 4704 -u root -p --databases partition_admin > partition_admin_$(date +%F).sql
+```
+
+## 8. 安全建议
+
+- 首次部署后立即执行 `reset-password` 修改 admin / operator / viewer 默认密码，或禁用不用的账号。
+- 设置强随机 `SESSION_SECRET`，环境变量文件权限保持 `600`。
+- TiDB 使用最小权限专用账号（不要用 root 长期运行）。
+- 平台端口仅对运维网段开放；公网访问请前置 HTTPS 反向代理与访问控制。
+- `DROP PARTITION` 删除的数据不可恢复：坚持先预览分区范围与 SQL、人工确认；生产初期建议使用 `dry_run` / `approve` 模式，验证稳定后再评估 `auto`。
+- 平台配置变更、计划生成/确认/取消、调度变更均有审计日志，建议随控制面库一并备份。
+
+## 9. 停止/升级/卸载
+
+```bash
+# 停止
+sudo systemctl stop partition-platform
+# 升级：替换二进制后重启（配置与数据在 TiDB，不会丢失）
+sudo systemctl restart partition-platform
+# 卸载服务（保留 TiDB 中的控制面数据）
+sudo systemctl disable --now partition-platform
+sudo rm -f /etc/systemd/system/partition-platform.service
+sudo systemctl daemon-reload
+```
+
+## 10. 版本与验证记录
+
+- v1.0.0：Go 单体后端 + 内嵌前端；控制面系统表位于 TiDB `partition_admin`；支持配置管理、计划预览、人工确认执行、执行/审计日志、定时任务（dry_run/approve/auto）、RBAC、租约锁与快照防变更。
+- 已在 TiDB v7.1.9（192.168.2.1:4704）完成端到端验证：4 张演示表（日/周/月/整型 epoch）生成并执行 DROP PARTITION 成功；二次预览无过期分区；快照变化拒绝执行；定时三种模式触发成功；`go test ./...` 通过。

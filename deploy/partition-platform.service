@@ -1,0 +1,22 @@
+[Unit]
+Description=TiDB Partition Cleanup Platform
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=partition
+Group=partition
+WorkingDirectory=/opt/partition-platform
+EnvironmentFile=/etc/partition-platform/partition-platform.env
+ExecStart=/opt/partition-platform/partition-platform
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
