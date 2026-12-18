@@ -44,20 +44,45 @@ func (s *Store) Now() time.Time {
 	return time.Now().In(s.Loc)
 }
 
+// upgradeColumns lists columns added after v1.0.0. EnsureSchema checks information_schema
+// and only issues a plain ALTER TABLE ... ADD COLUMN when the column is missing, so the
+// upgrade does not depend on ADD COLUMN IF NOT EXISTS support of a particular TiDB version.
+var upgradeColumns = []struct{ table, column, def string }{
+	{"partition_retention_config", "precreate_interval", "VARCHAR(16) NOT NULL DEFAULT ''"},
+	{"partition_retention_config", "precreate_ahead", "INT NOT NULL DEFAULT 0"},
+	{"partition_drop_item", "action", "VARCHAR(16) NOT NULL DEFAULT 'drop'"},
+}
+
 func (s *Store) EnsureSchema(ctx context.Context) error {
 	for _, stmt := range strings.Split(schemaSQL, ";") {
 		q := strings.TrimSpace(stmt)
 		if q == "" {
 			continue
 		}
+		// 升级用的 ALTER 语句供 DBA 手工执行；程序内由 upgradeColumns 按需补列
+		if strings.Contains(strings.ToUpper(q), "ALTER TABLE") {
+			continue
+		}
 		if _, err := s.DB.ExecContext(ctx, q); err != nil {
-			if strings.Contains(strings.ToUpper(q), "ALTER TABLE") && strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-				continue
-			}
-			if strings.Contains(strings.ToUpper(q), "ALTER TABLE") {
-				return fmt.Errorf("升级控制面表结构失败（%w）。请确认平台账号对 partition_admin 有 ALTER 权限，或由 DBA 手工执行 migrations/schema.sql 末尾的 ALTER TABLE 语句后重启", err)
-			}
 			return fmt.Errorf("exec schema statement: %w", err)
+		}
+	}
+	for _, c := range upgradeColumns {
+		var n int
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'partition_admin' AND table_name = ? AND column_name = ?`,
+			c.table, c.column).Scan(&n); err != nil {
+			return fmt.Errorf("check column %s.%s: %w", c.table, c.column, err)
+		}
+		if n > 0 {
+			continue
+		}
+		q := fmt.Sprintf("ALTER TABLE partition_admin.%s ADD COLUMN %s %s", c.table, c.column, c.def)
+		if _, err := s.DB.ExecContext(ctx, q); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				continue // 多副本同时启动时可能已被其他实例补上
+			}
+			return fmt.Errorf("升级控制面表结构失败（%s: %w）。请确认平台账号对 partition_admin 有 ALTER 权限，或由 DBA 手工执行 migrations/schema.sql 末尾的 ALTER TABLE 语句后重启", q, err)
 		}
 	}
 	return nil

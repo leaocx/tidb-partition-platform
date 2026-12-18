@@ -204,6 +204,9 @@ func PlanPrecreateUntil(cfg model.Config, meta *tidbmeta.TableMeta, base time.Ti
 		if meta.MaxValueHasRows {
 			return skip("MAXVALUE 分区 %s 中已有数据，拆分会重写数据，请评估后人工处理", maxPart.Name)
 		}
+		if meta.ReorganizeUnsupported {
+			return skip("当前 TiDB 版本（%s）低于 v7.0，不支持 REORGANIZE PARTITION 拆分 MAXVALUE 分区 %s，请人工处理或升级 TiDB", meta.ServerVersion, maxPart.Name)
+		}
 		maxLit := "MAXVALUE"
 		if method == "RANGE COLUMNS" {
 			maxLit = "(MAXVALUE)"

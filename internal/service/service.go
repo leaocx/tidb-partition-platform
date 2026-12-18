@@ -257,6 +257,10 @@ func (s *Service) loadMeta(ctx context.Context, cfg model.Config, checkMax bool)
 		meta.MaxValueErr = err.Error()
 		s.Log.Warn("check maxvalue partition failed", "schema", cfg.TableSchema, "table", cfg.TableName, "error", err)
 	}
+	if ok, ver, err := tidbmeta.ReorganizeSupported(ctx, s.DB); err == nil && !ok {
+		meta.ReorganizeUnsupported = true
+		meta.ServerVersion = ver
+	}
 	return meta, nil
 }
 

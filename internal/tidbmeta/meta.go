@@ -3,6 +3,8 @@ package tidbmeta
 import (
 	"context"
 	"database/sql"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -35,6 +37,29 @@ type TableMeta struct {
 	MaxValueHasRows bool
 	// MaxValueErr 记录探测失败原因；探测失败只影响预建项，不影响清理项
 	MaxValueErr string
+	// ReorganizeUnsupported 为 true 表示当前 TiDB 版本（< v7.0）不支持 REORGANIZE PARTITION
+	ReorganizeUnsupported bool
+	ServerVersion         string
+}
+
+var tidbVerRe = regexp.MustCompile(`TiDB-v(\d+)\.`)
+
+// ReorganizeSupported reports whether the connected TiDB supports ALTER TABLE ... REORGANIZE PARTITION
+// (introduced in v7.0). Unknown version strings are treated as supported.
+func ReorganizeSupported(ctx context.Context, db *sql.DB) (bool, string, error) {
+	var v string
+	if err := db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&v); err != nil {
+		return true, "", err
+	}
+	m := tidbVerRe.FindStringSubmatch(v)
+	if m == nil {
+		return true, v, nil
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil {
+		return true, v, nil
+	}
+	return major >= 7, v, nil
 }
 
 func quoteIdent(s string) string {

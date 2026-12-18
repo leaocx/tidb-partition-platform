@@ -249,3 +249,25 @@ func TestPrecreateMaxValueProbeErrorNote(t *testing.T) {
 		t.Fatalf("drop item should still be planned, got %s (%s)", d.Status, d.Note)
 	}
 }
+
+func TestPrecreateReorganizeUnsupportedOnOldTiDB(t *testing.T) {
+	l := loc(t)
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, l)
+	meta := colMeta("RANGE COLUMNS", "`created_at`", "created_at", "datetime",
+		pm("p20261217", "'2026-12-18'"),
+		pm("pmax", "MAXVALUE"),
+	)
+	meta.MaxValueChecked = true
+	meta.ReorganizeUnsupported, meta.ServerVersion = true, "5.7.25-TiDB-v6.5.12"
+	cfg := model.Config{TableSchema: "db", TableName: "t", RetentionDays: 30, PrecreateInterval: "day", PrecreateAhead: 2}
+	it := PlanPrecreate(cfg, meta, now, l)
+	if it.Status != "skipped" || !strings.Contains(it.Note, "v7.0") || it.SQLText != "" {
+		t.Fatalf("expected skipped on TiDB < v7, got %s (%s)", it.Status, it.Note)
+	}
+	// 无 MAXVALUE 时旧版本仍可 ADD PARTITION
+	meta2 := colMeta("RANGE COLUMNS", "`created_at`", "created_at", "datetime", pm("p20261217", "'2026-12-18'"))
+	meta2.ReorganizeUnsupported = true
+	if it := PlanPrecreate(cfg, meta2, now, l); it.Status != "pending" || !strings.Contains(it.SQLText, "ADD PARTITION") {
+		t.Fatalf("ADD PARTITION should still work on old TiDB, got %s", it.Status)
+	}
+}
