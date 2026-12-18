@@ -54,22 +54,31 @@ func (s *Service) Preview(ctx context.Context, operator, triggerType, mode strin
 	now := time.Now().In(s.Loc)
 	items := make([]model.Item, 0, len(configs))
 	for _, cfg := range configs {
-		meta, err := tidbmeta.Load(ctx, s.DB, cfg.TableSchema, cfg.TableName)
-		var it model.Item
-		if err != nil {
-			it = model.Item{
-				TableSchema:   cfg.TableSchema,
-				TableName:     cfg.TableName,
-				RetentionDays: cfg.RetentionDays,
-				Partitions:    []model.PartitionBound{},
-				Status:        "skipped",
-				CutoffTime:    now.AddDate(0, 0, -cfg.RetentionDays).Format(planner.DisplayLayout),
-				Note:          "读取元数据失败: " + err.Error(),
-			}
-		} else {
-			it = planner.PlanTable(cfg, meta, now, s.Loc)
+		actions := []string{planner.ActionDrop}
+		if planner.PrecreateEnabled(cfg) {
+			actions = append(actions, planner.ActionAdd)
 		}
-		items = append(items, it)
+		meta, err := s.loadMeta(ctx, cfg, planner.PrecreateEnabled(cfg))
+		for _, action := range actions {
+			var it model.Item
+			if err != nil {
+				it = model.Item{
+					Action:        action,
+					TableSchema:   cfg.TableSchema,
+					TableName:     cfg.TableName,
+					RetentionDays: cfg.RetentionDays,
+					Partitions:    []model.PartitionBound{},
+					Status:        "skipped",
+					Note:          "读取元数据失败: " + err.Error(),
+				}
+				if action == planner.ActionDrop {
+					it.CutoffTime = now.AddDate(0, 0, -cfg.RetentionDays).Format(planner.DisplayLayout)
+				}
+			} else {
+				it = planner.PlanItem(action, cfg, meta, now, s.Loc)
+			}
+			items = append(items, it)
+		}
 	}
 	status := "pending_confirm"
 	if mode == "dry_run" {
@@ -148,16 +157,17 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 			_ = s.Store.SetPlanStatus(ctx, plan.ID, "failed", msg)
 			return nil, errors.New(msg)
 		}
-		meta, err := tidbmeta.Load(ctx, s.DB, it.TableSchema, it.TableName)
+		action := it.ActionOrDefault()
+		meta, err := s.loadMeta(ctx, *cfg, action == planner.ActionAdd)
 		var newItem model.Item
 		if err != nil {
 			newItem = model.Item{
-				TableSchema: it.TableSchema, TableName: it.TableName, RetentionDays: it.RetentionDays,
+				Action: action, TableSchema: it.TableSchema, TableName: it.TableName, RetentionDays: it.RetentionDays,
 				Partitions: []model.PartitionBound{}, Status: "skipped",
 				Note: "读取元数据失败: " + err.Error(),
 			}
 		} else {
-			newItem = planner.PlanTable(*cfg, meta, now, s.Loc)
+			newItem = planner.PlanItem(action, *cfg, meta, now, s.Loc)
 		}
 		newItem.ID = it.ID
 		newItem.PlanID = it.PlanID
@@ -229,6 +239,19 @@ func (s *Service) Confirm(ctx context.Context, planID int64, operator string) (*
 	s.Store.AddAudit(ctx, operator, "execute_plan", plan.PlanNo,
 		fmt.Sprintf("tables=%d success=%d failed=%d status=%s", execCount, successCount, failCount, finalStatus))
 	return s.Store.GetPlan(ctx, plan.ID)
+}
+
+// loadMeta reads table metadata; when checkMax is set it also probes whether the
+// trailing MAXVALUE partition is empty (needed before pre-creating partitions).
+func (s *Service) loadMeta(ctx context.Context, cfg model.Config, checkMax bool) (*tidbmeta.TableMeta, error) {
+	meta, err := tidbmeta.Load(ctx, s.DB, cfg.TableSchema, cfg.TableName)
+	if err != nil || !checkMax || !meta.Exists {
+		return meta, err
+	}
+	if err := tidbmeta.CheckMaxValue(ctx, s.DB, meta); err != nil {
+		return nil, fmt.Errorf("检查 MAXVALUE 分区失败: %w", err)
+	}
+	return meta, nil
 }
 
 func (s *Service) Cancel(ctx context.Context, planID int64, operator string) (*model.Plan, error) {

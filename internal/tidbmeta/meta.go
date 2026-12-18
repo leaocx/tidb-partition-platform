@@ -30,6 +30,42 @@ type TableMeta struct {
 	Expression  string
 	Columns     map[string]ColumnMeta
 	Partitions  []PartitionMeta
+	// MaxValueChecked/MaxValueHasRows 由 CheckMaxValue 填充，用于判断能否安全拆分 MAXVALUE 分区
+	MaxValueChecked bool
+	MaxValueHasRows bool
+}
+
+func quoteIdent(s string) string {
+	return "`" + strings.ReplaceAll(s, "`", "``") + "`"
+}
+
+// CheckMaxValue probes whether the trailing MAXVALUE partition (if any) holds rows.
+func CheckMaxValue(ctx context.Context, db *sql.DB, m *TableMeta) error {
+	if m == nil || len(m.Partitions) == 0 {
+		return nil
+	}
+	last := m.Partitions[0]
+	for _, p := range m.Partitions {
+		if p.Ordinal > last.Ordinal {
+			last = p
+		}
+	}
+	if !strings.EqualFold(strings.TrimSpace(last.Description), "MAXVALUE") {
+		return nil
+	}
+	var one int
+	err := db.QueryRowContext(ctx, "SELECT 1 FROM "+quoteIdent(m.Schema)+"."+quoteIdent(m.Table)+
+		" PARTITION ("+quoteIdent(last.Name)+") LIMIT 1").Scan(&one)
+	switch {
+	case err == sql.ErrNoRows:
+		m.MaxValueHasRows = false
+	case err != nil:
+		return err
+	default:
+		m.MaxValueHasRows = true
+	}
+	m.MaxValueChecked = true
+	return nil
 }
 
 func Load(ctx context.Context, db *sql.DB, schema, table string) (*TableMeta, error) {

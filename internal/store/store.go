@@ -51,6 +51,9 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 			continue
 		}
 		if _, err := s.DB.ExecContext(ctx, q); err != nil {
+			if strings.Contains(strings.ToUpper(q), "ALTER TABLE") && strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				continue
+			}
 			return fmt.Errorf("exec schema statement: %w", err)
 		}
 	}
@@ -124,14 +127,14 @@ func (s *Store) ListUsers(ctx context.Context) ([]model.User, error) {
 
 // ---------- Config ----------
 
-const configCols = `id, cluster_id, table_schema, table_name, partition_retention_days, time_kind, enabled, max_drop_per_run, remark, version, created_by, created_at, updated_by, updated_at`
+const configCols = `id, cluster_id, table_schema, table_name, partition_retention_days, time_kind, enabled, max_drop_per_run, precreate_interval, precreate_ahead, remark, version, created_by, created_at, updated_by, updated_at`
 
 func scanConfig(sc interface{ Scan(...any) error }) (*model.Config, error) {
 	c := &model.Config{}
 	var enabled int
 	var created, updated time.Time
 	if err := sc.Scan(&c.ID, &c.ClusterID, &c.TableSchema, &c.TableName, &c.RetentionDays, &c.TimeKind,
-		&enabled, &c.MaxDropPerRun, &c.Remark, &c.Version, &c.CreatedBy, &created, &c.UpdatedBy, &updated); err != nil {
+		&enabled, &c.MaxDropPerRun, &c.PrecreateInterval, &c.PrecreateAhead, &c.Remark, &c.Version, &c.CreatedBy, &created, &c.UpdatedBy, &updated); err != nil {
 		return nil, err
 	}
 	c.Enabled = enabled == 1
@@ -211,9 +214,9 @@ func (s *Store) CreateConfig(ctx context.Context, c *model.Config) error {
 	}
 	res, err := s.DB.ExecContext(ctx,
 		`INSERT INTO partition_admin.partition_retention_config
-		 (cluster_id, table_schema, table_name, partition_retention_days, time_kind, enabled, max_drop_per_run, remark, version, created_by, created_at, updated_by, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ClusterID, c.TableSchema, c.TableName, c.RetentionDays, c.TimeKind, enabled, c.MaxDropPerRun, c.Remark,
+		 (cluster_id, table_schema, table_name, partition_retention_days, time_kind, enabled, max_drop_per_run, precreate_interval, precreate_ahead, remark, version, created_by, created_at, updated_by, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ClusterID, c.TableSchema, c.TableName, c.RetentionDays, c.TimeKind, enabled, c.MaxDropPerRun, c.PrecreateInterval, c.PrecreateAhead, c.Remark,
 		c.Version, c.CreatedBy, now, c.UpdatedBy, now)
 	if err != nil {
 		return err
@@ -230,10 +233,10 @@ func (s *Store) UpdateConfig(ctx context.Context, c *model.Config) error {
 	}
 	res, err := s.DB.ExecContext(ctx,
 		`UPDATE partition_admin.partition_retention_config
-		 SET table_schema = ?, table_name = ?, partition_retention_days = ?, time_kind = ?, enabled = ?, max_drop_per_run = ?, remark = ?,
+		 SET table_schema = ?, table_name = ?, partition_retention_days = ?, time_kind = ?, enabled = ?, max_drop_per_run = ?, precreate_interval = ?, precreate_ahead = ?, remark = ?,
 		     version = version + 1, updated_by = ?, updated_at = ?
 		 WHERE id = ?`,
-		c.TableSchema, c.TableName, c.RetentionDays, c.TimeKind, enabled, c.MaxDropPerRun, c.Remark, c.UpdatedBy, now, c.ID)
+		c.TableSchema, c.TableName, c.RetentionDays, c.TimeKind, enabled, c.MaxDropPerRun, c.PrecreateInterval, c.PrecreateAhead, c.Remark, c.UpdatedBy, now, c.ID)
 	if err != nil {
 		return err
 	}
@@ -294,9 +297,9 @@ func (s *Store) CreatePlan(ctx context.Context, p *model.Plan) error {
 		pj, _ := json.Marshal(it.Partitions)
 		ires, err := tx.ExecContext(ctx,
 			`INSERT INTO partition_admin.partition_drop_item
-			 (plan_id, table_schema, table_name, retention_days, cutoff_time, partition_count, partitions_json, sql_text, status, note, error, duration_ms)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			p.ID, it.TableSchema, it.TableName, it.RetentionDays, nullableTime(it.CutoffTime, s.Loc), it.PartitionCount,
+			 (plan_id, action, table_schema, table_name, retention_days, cutoff_time, partition_count, partitions_json, sql_text, status, note, error, duration_ms)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.ID, it.ActionOrDefault(), it.TableSchema, it.TableName, it.RetentionDays, nullableTime(it.CutoffTime, s.Loc), it.PartitionCount,
 			string(pj), it.SQLText, it.Status, it.Note, it.Error, it.DurationMs)
 		if err != nil {
 			return err
@@ -346,7 +349,7 @@ func (s *Store) GetPlan(ctx context.Context, id int64) (*model.Plan, error) {
 
 func (s *Store) listItems(ctx context.Context, planID int64) ([]model.Item, error) {
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, plan_id, table_schema, table_name, retention_days, cutoff_time, partition_count, partitions_json,
+		`SELECT id, plan_id, COALESCE(action,'drop'), table_schema, table_name, retention_days, cutoff_time, partition_count, partitions_json,
 		        COALESCE(sql_text,''), status, note, COALESCE(error,''), duration_ms
 		 FROM partition_admin.partition_drop_item WHERE plan_id = ? ORDER BY id`, planID)
 	if err != nil {
@@ -358,7 +361,7 @@ func (s *Store) listItems(ctx context.Context, planID int64) ([]model.Item, erro
 		it := model.Item{}
 		var cutoff sql.NullTime
 		var pj sql.NullString
-		if err := rows.Scan(&it.ID, &it.PlanID, &it.TableSchema, &it.TableName, &it.RetentionDays, &cutoff,
+		if err := rows.Scan(&it.ID, &it.PlanID, &it.Action, &it.TableSchema, &it.TableName, &it.RetentionDays, &cutoff,
 			&it.PartitionCount, &pj, &it.SQLText, &it.Status, &it.Note, &it.Error, &it.DurationMs); err != nil {
 			return nil, err
 		}

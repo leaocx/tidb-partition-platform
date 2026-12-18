@@ -9,6 +9,10 @@ type Config struct {
 	TimeKind       string `json:"time_kind"`
 	Enabled        bool   `json:"enabled"`
 	MaxDropPerRun  int    `json:"max_drop_per_run"`
+	// PrecreateInterval: ''(关闭) / auto / day / week / month
+	PrecreateInterval string `json:"precreate_interval"`
+	// PrecreateAhead: 需要提前预建的分区个数（按粒度计），0 表示关闭
+	PrecreateAhead int `json:"precreate_ahead"`
 	Remark         string `json:"remark"`
 	Version        int    `json:"version"`
 	CreatedBy      string `json:"created_by"`
@@ -27,6 +31,8 @@ type PartitionBound struct {
 type Item struct {
 	ID             int64            `json:"id"`
 	PlanID         int64            `json:"plan_id"`
+	// Action: drop（清理过期分区）/ add（预建未来分区）
+	Action         string           `json:"action"`
 	TableSchema    string           `json:"table_schema"`
 	TableName      string           `json:"table_name"`
 	RetentionDays  int              `json:"retention_days"`
@@ -38,6 +44,14 @@ type Item struct {
 	Note           string           `json:"note"`
 	Error          string           `json:"error"`
 	DurationMs     int64            `json:"duration_ms"`
+}
+
+// ActionOrDefault returns the item action, defaulting to drop for legacy rows.
+func (it Item) ActionOrDefault() string {
+	if it.Action == "" {
+		return "drop"
+	}
+	return it.Action
 }
 
 type Plan struct {
